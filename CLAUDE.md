@@ -27,7 +27,7 @@ bash _tests/test.sh <jamf-instance-url>
 Every script sources `_common-framework.sh` as its foundation:
 
 ```bash
-DIR=$(dirname "$0")
+DIR=$(/usr/bin/dirname "$0")
 source "$DIR/_common-framework.sh"
 ```
 
@@ -59,10 +59,13 @@ The `instance_list_type` variable in a script controls iOS filtering: `"ios"` in
 
 ### Script Conventions
 
+Full conventions for jamf-cli-pattern scripts are in `_Docs/script-style-guide.md`.
+Key points:
+
 - Scripts support both **interactive mode** (no arguments — prompts user) and **CLI mode** with flags
 - Common CLI flags: `-il FILENAME` (instance list name without `.txt`), `-i JSS_URL` (single instance), `-a`/`--all-instances`, `-v`/`--verbose`, `-h`/`--help`
 - Temp files go to `/tmp/mjt/`; logs go to `$HOME/Library/Logs/JAMF/`
-- Each script defines a `usage()` function
+- Help text is inline `echo` statements in the `-h|--help` case — no `usage()` function
 - Variables and functions use `snake_case`
 - Log output within functions uses `echo "   [function_name] message"` (3-space indent + bracketed name)
 - The main execution loop iterates: `for instance in "${instance_choice_array[@]}"; do`
