@@ -12,3 +12,4 @@ exclusion-lists/*.txt
 platform-api-instance-lists/*.txt
 **/.DS_Store
 .DS_Store
+session-summary.md
