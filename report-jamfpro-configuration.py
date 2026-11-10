@@ -514,7 +514,8 @@ import subprocess
 import sys
 import threading
 import time
-from datetime import datetime
+from copy import copy
+from datetime import date, datetime
 from typing import Any
 import shutil
 import xml.etree.ElementTree as ET
@@ -692,54 +693,58 @@ def _font(bold: bool = False, colour: str = _BLACK,
     return Font(bold=bold, color=colour, size=size, name=name)
 
 
-def _apply_title_row(ws, text: str, ncols: int) -> None:
-    """Write title in col A, fill all columns pink — no merge so sorting never disrupts it.
+# ── Table-export styling (matches "Example output.xlsx") ─────────────────────
+# Row 1 is the column header row (no title bar) and the whole sheet is one
+# Excel Table from A1, so columns sort/filter the moment the file opens.
+#   Header : Arial 11 bold #E00079, no fill, row height 30, vertically centred
+#   Data   : Arial 10 black, no fill (TableStyleLight1 row stripes show
+#            through), vertically centred
+#   Borders: thin black vertical dividers between columns only — no outer
+#            edges, no horizontal lines
+#   Dates  : real Excel dates formatted dd/mm/yyyy so they sort correctly
+_HDR_PINK      = "E00079"
+_HEADER_HEIGHT = 30
+_WRAP_OVER     = 60   # wrap single-line text only when longer than this
+_ISO_DATE_RE   = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
-    Title row height is fixed at 35 (Excel points) per Sanchi's preference —
-    gives the pink title bar a consistent presence across sheets instead of
-    shrinking to text height.
-    """
-    ws.append([_dedash(text)] + [""] * (ncols - 1))
-    row = ws.max_row
-    for col in range(1, ncols + 1):
-        cell = ws.cell(row=row, column=col)
-        cell.fill      = _fill(_PINK)
-        cell.font      = _font(bold=True, colour=_WHITE, size=12)
-        cell.alignment = Alignment(horizontal="left", vertical="center",
-                                    wrap_text=True)
-    ws.row_dimensions[row].height = 35
+
+def _divider_border(col: int, ncols: int,
+                    colour: str | None = None) -> Border:
+    """Thin vertical dividers between columns; nothing on the outer edges."""
+    s = Side(style="thin", color=colour) if colour else Side(style="thin")
+    return Border(
+        left=s if col > 1 else Side(),
+        right=s if col < ncols else Side(),
+    )
+
+
+def _table_cell_value(v):
+    """Convert ISO 'YYYY-MM-DD' strings to dates so date columns sort."""
+    if isinstance(v, str) and _ISO_DATE_RE.match(v):
+        try:
+            return datetime.strptime(v, "%Y-%m-%d").date()
+        except ValueError:
+            return v
+    return v
+
+
+def _needs_wrap(v) -> bool:
+    if not isinstance(v, str):
+        return False
+    return "\n" in v or len(v) > _WRAP_OVER
 
 
 def _apply_column_headers(ws, headers: list[str]) -> None:
-    """Bold magenta text, white background, thick black bottom border.
-
-    Header row height is fixed at 35 (Excel "points") per Sanchi's preference
-    — gives wrapped column titles room to breathe even when the underlying
-    column is narrow. Note: openpyxl row heights are in Excel points, not
-    pixels; the value reads visually similar at normal Excel zoom.
-    """
+    """Row-1 table header: Arial 11 bold magenta, no fill, height 30."""
     ws.append([_dedash(h) for h in headers])
     row = ws.max_row
-    _thick_black = Side(style="medium", color=_BLACK)
-    _thin_grey   = _side(_BORDER_CLR)
-    _black_thin  = Side(style="thin", color=_BLACK)
     ncols = len(headers)
-    for col, _ in enumerate(headers, 1):
+    for col in range(1, ncols + 1):
         cell = ws.cell(row=row, column=col)
-        cell.fill   = _fill(_WHITE)
-        cell.font   = _font(bold=True, colour=_PINK)
-        # Thick black bottom separates header from data. Inner vertical
-        # dividers are black; outer table edges stay thin grey.
-        left  = _black_thin if col > 1     else _thin_grey
-        right = _black_thin if col < ncols else _thin_grey
-        cell.border = Border(
-            left=left, right=right,
-            top=_thin_grey, bottom=_thick_black,
-        )
-        cell.alignment = Alignment(horizontal="left", vertical="center",
-                                    wrap_text=True)
-    # Fixed header height so wrapped column titles have room.
-    ws.row_dimensions[row].height = 35
+        cell.font      = _font(bold=True, colour=_HDR_PINK, size=11)
+        cell.border    = _divider_border(col, ncols)
+        cell.alignment = Alignment(vertical="center")
+    ws.row_dimensions[row].height = _HEADER_HEIGHT
 
 
 def _apply_section_header(ws, text: str, ncols: int) -> None:
@@ -776,36 +781,25 @@ def _apply_data_row(
     """
     # Normalise: None or empty string → "-"; strip long dashes from text.
     normalised = [
-        _dedash(v) if (v is not None and str(v).strip() != "") else "-"
+        _table_cell_value(_dedash(v))
+        if (v is not None and str(v).strip() != "") else "-"
         for v in values
     ]
     ws.append(normalised)
     row = ws.max_row
 
-    _thin_light = _side(_BORDER_CLR)
-    if vertical_grid_50pct:
-        # Sheet-level 50%-grey override (Health Check Key) — keeps the
-        # softer separator look on that single reference sheet.
-        _thin_50 = Side(style="thin", color=_GREY_50PCT)
-        _per_cell_border = lambda c: Border(
-            left=_thin_50, right=_thin_50,
-            top=_thin_light, bottom=_thin_light,
-        )
-    else:
-        # Default rows: black inner vertical dividers, thin grey outer
-        # edges. Top/bottom stay thin grey so horizontal lines don't bulk
-        # up the gridded look.
-        _per_cell_border = lambda c: _inner_grid_border(
-            c, ncols, top=_thin_light, bottom=_thin_light,
-        )
+    # Health Check Key keeps its softer 50%-grey dividers; every other sheet
+    # uses the example's thin black dividers.
+    _div_colour = _GREY_50PCT if vertical_grid_50pct else None
 
     for col in range(1, ncols + 1):
         cell = ws.cell(row=row, column=col)
-        cell.fill      = _fill(_WHITE)
         cell.font      = _font()
-        cell.border    = _per_cell_border(col)
-        cell.alignment = Alignment(horizontal="left", vertical="center",
-                                    wrap_text=True)
+        cell.border    = _divider_border(col, ncols, _div_colour)
+        cell.alignment = Alignment(vertical="center",
+                                    wrap_text=_needs_wrap(cell.value))
+        if isinstance(cell.value, date):
+            cell.number_format = "dd/mm/yyyy"
     # Row height intentionally NOT set — let Excel autofit on open.
 
 
@@ -818,20 +812,17 @@ def _apply_summary_sheet(ws, rows: list[list], ncols: int) -> None:
     - No '-' substitution — blank cells stay blank
     """
     _thick_black  = Side(style="medium", color=_BLACK)
-    _thin_grey    = _side(_BORDER_CLR)
     _black_thin   = Side(style="thin", color=_BLACK)
     _section_fill = _fill("F5F5F5")  # very light grey for section headers
 
     def _summary_border(col: int, *, section: bool) -> Border:
-        # Section banners get a thick black bottom; everything else uses
-        # the standard thin grey. Inner vertical dividers are black on
-        # every row type so the column grid stays visible across sections.
-        left  = _black_thin if col > 1     else _thin_grey
-        right = _black_thin if col < ncols else _thin_grey
+        # Same thin black inner dividers as the table sheets (no outer
+        # edges). Section banners keep a thick black bottom so the summary
+        # still reads in blocks.
         return Border(
-            left=left, right=right,
-            top=_thin_grey,
-            bottom=_thick_black if section else _thin_grey,
+            left=_black_thin if col > 1 else Side(),
+            right=_black_thin if col < ncols else Side(),
+            bottom=_thick_black if section else Side(),
         )
 
     for row_values in rows:
@@ -853,16 +844,14 @@ def _apply_summary_sheet(ws, rows: list[list], ncols: int) -> None:
                 cell.border = _summary_border(col, section=True)
                 cell.alignment = Alignment(horizontal="left", vertical="center")
             elif is_blank:
-                cell.fill   = _fill(_WHITE)
                 cell.font   = _font()
                 cell.border = _summary_border(col, section=False)
                 cell.alignment = Alignment(horizontal="left", vertical="center")
             else:
-                cell.fill   = _fill(_WHITE)
                 cell.font   = _font()
                 cell.border = _summary_border(col, section=False)
                 cell.alignment = Alignment(horizontal="left", vertical="center",
-                                            wrap_text=True)
+                                            wrap_text=_needs_wrap(cell.value))
         # Row heights intentionally NOT set — Excel autofits on open.
 
 def _autofit_columns(
@@ -910,14 +899,9 @@ def _autofit_columns(
         ws.column_dimensions[col_letter].width = max(widest + 2, min_width)
 
 
-def _freeze_header_rows(ws, freeze_row: int = 3) -> None:
-    """Freeze rows above freeze_row (title + column headers)."""
-    ws.freeze_panes = ws.cell(row=freeze_row, column=1)
-
-
-def _trim_empty_rows_cols(ws, header_rows: int = 2) -> None:
-    """Delete columns and rows that contain no data in the data region (rows 3+).
-    Header rows (title + column headers) are never removed.
+def _trim_empty_rows_cols(ws, header_rows: int = 1) -> None:
+    """Delete columns and rows that contain no data in the data region (rows 2+).
+    The header row is never removed.
     Deletions run in reverse so indices stay valid.
     """
     def _blank(cell) -> bool:
@@ -977,11 +961,10 @@ def build_workbook(sheets: dict[str, dict]) -> Workbook:
             ws.sheet_properties.tabColor = _tab
         headers  = spec["headers"]
         ncols    = len(headers)
-        title    = spec.get("title", sheet_name)
-
-        _apply_title_row(ws, title, ncols)
+        # No title row: row 1 is the header row and the sheet is a plain
+        # table export (spec["title"] is still used by terminal output).
+        # No freeze panes, matching the reference example.
         _apply_column_headers(ws, headers)
-        _freeze_header_rows(ws, freeze_row=3)
 
         rows = spec.get("rows", [])
         _vgrid_50 = bool(spec.get("vertical_grid_50pct"))
@@ -1017,21 +1000,18 @@ def build_workbook(sheets: dict[str, dict]) -> Workbook:
         # address after build_workbook returns and so needs stable indices).
         _did_trim = not spec.get("skip_trim")
         if _did_trim:
-            _trim_empty_rows_cols(ws, header_rows=2)
+            _trim_empty_rows_cols(ws, header_rows=1)
 
         # ── Apply per-cell hyperlinks ────────────────────────────────────────
         # Spec key: "hyperlinks" → dict mapping (data_row_idx_0based,
         # col_idx_0based) to url. Applied AFTER trim so row indices reflect
         # the final layout.
         #
-        # Row math: build_workbook reserves rows 1 (title) and 2 (column
-        # headers). _freeze_header_rows side-effectively materialises an
-        # empty row 3 via ws.cell(row=3, ...). When trim runs that blank
-        # row gets removed, so data rows start at Excel row 3. When trim
-        # is skipped, the blank row sticks and data starts at row 4.
+        # Row math: row 1 is the column header row, data starts at row 2
+        # (trim only removes fully-blank data rows, which never carry links).
         _hyperlinks = spec.get("hyperlinks") or {}
         if _hyperlinks:
-            _data_row_start = 3 if _did_trim else 4
+            _data_row_start = 2
             for (data_idx, col_idx), url in _hyperlinks.items():
                 if not url:
                     continue
@@ -1040,6 +1020,8 @@ def build_workbook(sheets: dict[str, dict]) -> Workbook:
                 if excel_row > ws.max_row or excel_col > ws.max_column:
                     continue
                 cell = ws.cell(row=excel_row, column=excel_col)
+                _keep_border = copy(cell.border)
+                _keep_wrap   = cell.alignment.wrap_text
                 cell.hyperlink = url
                 # The "Hyperlink" built-in named style gives blue underlined
                 # text. Fall back to manual styling if Excel ever drops the
@@ -1047,11 +1029,14 @@ def build_workbook(sheets: dict[str, dict]) -> Workbook:
                 try:
                     cell.style = "Hyperlink"
                 except (KeyError, ValueError):
-                    cell.font = Font(color="0563C1", underline="single")
-                # Re-assert vertical centering — assigning a named style can
-                # reset alignment back to Excel defaults (top-left).
+                    pass
+                # Assigning a named style resets font/border/alignment, so
+                # re-assert the table look (Arial 10, dividers, centred).
+                cell.font = Font(name="Arial", size=10, color="0563C1",
+                                 underline="single")
+                cell.border = _keep_border
                 cell.alignment = Alignment(
-                    horizontal="left", vertical="center", wrap_text=True
+                    vertical="center", wrap_text=_keep_wrap
                 )
 
         # ── Hover tooltips for Health Check issues ───────────────────────────
@@ -1066,11 +1051,11 @@ def build_workbook(sheets: dict[str, dict]) -> Workbook:
         if _icp:
             _issues_col = None
             for _c in range(1, (ws.max_column or 0) + 1):
-                if str(ws.cell(row=2, column=_c).value or "").strip().lower() == "issues":
+                if str(ws.cell(row=1, column=_c).value or "").strip().lower() == "issues":
                     _issues_col = _c
                     break
             if _issues_col is not None:
-                for _r in range(3, (ws.max_row or 2) + 1):
+                for _r in range(2, (ws.max_row or 1) + 1):
                     _cell = ws.cell(row=_r, column=_issues_col)
                     _ctext = _build_health_comment(_cell.value, _icp)
                     if not _ctext:
@@ -1093,10 +1078,10 @@ def build_workbook(sheets: dict[str, dict]) -> Workbook:
         _skip_table = spec.get("summary_style") or spec.get("matrix_style")
         if not _skip_table:
             _actual_ncols = ws.max_column or 1
-            _actual_nrows = ws.max_row or 2
-            # Only register a table if we have at least a header row
-            if _actual_nrows > 2 and _actual_ncols >= 1:
-                header_row = 2
+            _actual_nrows = ws.max_row or 1
+            # Only register a table if there's a header plus at least one row
+            if _actual_nrows > 1 and _actual_ncols >= 1:
+                header_row = 1
                 last_row   = max(header_row, _actual_nrows)
                 last_col   = get_column_letter(_actual_ncols)
                 table_ref  = f"A{header_row}:{last_col}{last_row}"
@@ -1108,7 +1093,7 @@ def build_workbook(sheets: dict[str, dict]) -> Workbook:
                     name="TableStyleLight1",
                     showFirstColumn=False,
                     showLastColumn=False,
-                    showRowStripes=False,
+                    showRowStripes=True,
                     showColumnStripes=False,
                 )
                 ws.add_table(tbl)
@@ -4881,7 +4866,7 @@ _CATALOG_MAX_AGE_DAYS = 3  # re-download only when newest cached copy is older
 
 
 def _fetch_auto_update_catalog() -> "pathlib.Path | None":
-    """Download the Jamf Auto Update catalog CSV, honouring a 6-day cache.
+    """Download the Jamf Auto Update catalog CSV, honouring a short cache.
 
     If a cached copy exists and is <= _CATALOG_MAX_AGE_DAYS old, it is reused
     without any network call. Otherwise the CSV is downloaded fresh from
@@ -4985,16 +4970,28 @@ def _load_auto_update_versions(csv_path: pathlib.Path) -> "dict[str, str]":
         header = [c.strip().lower() for c in rows[header_idx]]
         try:
             col_display = header.index("display name")
-            col_jamf    = header.index("jamf auto update name")
             col_version = header.index("version")
         except ValueError:
+            print(
+                f"  ! Catalog CSV is missing a 'Display Name' or 'Version' "
+                f"column (header: {header}).",
+                file=sys.stderr,
+            )
             return versions
+        # The "Jamf Auto Update Name" column was dropped from the export; it
+        # is just the display name without spaces, so derive it when absent.
+        col_jamf = header.index("jamf auto update name") \
+            if "jamf auto update name" in header else None
 
         for row in rows[header_idx + 1:]:
-            if len(row) <= max(col_display, col_jamf, col_version):
+            if len(row) <= max(col_display, col_version):
                 continue
             display = row[col_display].strip()
-            jamf    = row[col_jamf].strip()
+            jamf    = (
+                row[col_jamf].strip()
+                if col_jamf is not None and col_jamf < len(row)
+                else display.replace(" ", "")
+            )
             version = row[col_version].strip()
             if not version:
                 continue
@@ -5959,7 +5956,7 @@ def _export_one(args, fmt, selected_sheets, terminal_dataset) -> int:
         _au_versions = (
             _load_auto_update_versions(_catalog_csv) if _catalog_csv else {}
         )
-        _section_done("Auto Update catalog entries", len(_au_versions) // 2)
+        _section_done("Auto Update catalog entries", len(_au_versions))
 
         # Build embedding index for fuzzy catalog matching (requires nomic-embed-text)
         if _use_ollama and OLLAMA_EMBED_MODEL and _au_versions:
