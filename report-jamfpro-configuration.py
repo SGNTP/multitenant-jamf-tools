@@ -515,7 +515,7 @@ import sys
 import threading
 import time
 from copy import copy
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 import shutil
 import xml.etree.ElementTree as ET
@@ -527,6 +527,10 @@ from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.table import Table, TableStyleInfo
 from openpyxl.comments import Comment
 import zipfile
+
+# MDM profile / CA renewal rules shared with report-macos-blueprint-status.sh
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import _mdm_renewal as mdm
 
 
 # ── MJT auth bridge ──────────────────────────────────────────────────────────
@@ -3301,6 +3305,8 @@ HEALTH_CHECK_REFERENCES: dict[str, str] = {
         "https://learn.jamf.com/bundle/jamf-pro-documentation-current/page/Computer_Extension_Attributes.html",
     "MDM Expired":
         "https://learn.jamf.com/bundle/jamf-pro-documentation-current/page/Automatic_Renewal_of_the_MDM_Profile.html",
+    "MDM profile renewal":
+        "https://learn.jamf.com/bundle/jamf-pro-documentation-current/page/Automatic_Renewal_of_the_MDM_Profile.html",
     "No check-in for N days":
         "https://learn.jamf.com/bundle/jamf-pro-documentation-current/page/Computer_Check-In.html",
     "Unsupervised":
@@ -3349,6 +3355,17 @@ HEALTH_CHECK_DEFINITIONS: list[tuple[str, str, str]] = [
         "Device has fallen out of management. Configuration profiles stop "
         "applying, new policies can't reach it, and Apple won't deliver "
         "MDM commands to it.",
+    ),
+    (
+        "MDM profile renewal",
+        "MDM profile is inside the renewal window but has not renewed, or its "
+        "expiry date is missing. The cause is named on the row: Mac not "
+        "checking in, expiry capped by the built-in CA, Renew MDM Profile "
+        "command stuck, or no renewal triggered.",
+        "Jamf Pro renews the MDM profile (and its identity certificate) "
+        "automatically once the next MDM command or check-in arrives. If it "
+        "never does, the profile eventually expires and the Mac falls out of "
+        "management.",
     ),
     (
         "No check-in for N days",
@@ -3569,6 +3586,8 @@ _MACOS_ISSUE_MATCH: list[tuple[str, str]] = [
     ("no role", "No role assigned"),
     ("no check-in for", "No check-in for N days"),
     ("mdm expired", "MDM Expired"),
+    ("mdm profile renewal", "MDM profile renewal"),
+    ("mdm profile expiry unknown", "MDM profile renewal"),
     ("unsupervised", "Unsupervised"),
     ("minimum support", "Minimum support macOS"),
     ("unsupported", "Unsupported macOS"),
@@ -4236,6 +4255,83 @@ def list_computers_inventory(
     if isinstance(data, dict):
         return data.get("results", []) or []
     return []
+
+
+def build_mdm_renewal_context(
+    profile_name: str | None,
+    window_days: "int | None" = None,
+    stale_days: int = mdm.DEFAULT_STALE_DAYS,
+    comm_days: int = mdm.DEFAULT_COMM_DAYS,
+    lookback_days: int = mdm.DEFAULT_LOOKBACK_DAYS,
+    pending_threshold: int = mdm.DEFAULT_PENDING_THRESHOLD,
+    mgmt_ids: "list[str] | None" = None,
+) -> "mdm.RenewalContext":
+    """Fetch the shared MDM renewal data ONCE per run (read-only).
+
+    A handful of bulk calls, none per Mac:
+      * device-communication-settings  - renewal window + auto-renew flags
+      * certificate-authority active   - built-in CA notAfter
+      * jamf-pro-notifications list    - tenant-wide APNs / CA alerts
+      * mdm list                       - Renew MDM Profile commands
+        (INSTALL_PROFILE with profileId -20) in the lookback period
+      * mdm list                       - pending INSTALL_PROFILE commands:
+        batches of 50 management IDs, or one fleet-wide query for big fleets
+    Anything that fails is left out and reported through ctx.notes.
+    """
+    auth = _auth_args(profile_name)
+    base = ["jamf-cli", "pro"]
+    tail = ["--output", "json"] + auth
+    settings = parse_json(run_cmd_maybe(base + ["device-communication-settings", "get"] + tail))
+    ca = parse_json(run_cmd_maybe(base + ["certificate-authority", "active"] + tail))
+    since = (datetime.now(timezone.utc) - timedelta(days=lookback_days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    commands = parse_json(run_cmd_maybe(
+        base + ["mdm", "list", "--page-size", "2000", "--filter",
+                f"command==INSTALL_PROFILE;profileId==-20;dateSent=ge={since}"] + tail
+    ))
+    notifications = parse_json(run_cmd_maybe(
+        base + ["jamf-pro-notifications", "list"] + tail))
+    server_url = parse_json(run_cmd_maybe(base + ["jamf-pro-server-url", "get"] + tail))
+
+    pending: "list | None" = None
+    ids = [i for i in (mgmt_ids or []) if i]
+    if ids:
+        filters = (
+            [f"clientManagementId=in=({','.join(ids[i:i + mdm.PENDING_BATCH])})"
+             f";status==Pending;command==INSTALL_PROFILE"
+             for i in range(0, len(ids), mdm.PENDING_BATCH)]
+            if len(ids) <= mdm.PENDING_BULK_OVER
+            else ["status==Pending;command==INSTALL_PROFILE"]
+        )
+        pending = []
+        for flt in filters:
+            part = parse_json(run_cmd_maybe(
+                base + ["mdm", "list", "--page-size", "2000", "--filter", flt] + tail))
+            if not isinstance(part, list):
+                pending = None   # any failed query makes the whole count unreliable
+                break
+            pending.extend(part)
+    return mdm.RenewalContext(
+        settings=settings, ca=ca,
+        commands=commands if isinstance(commands, list) else None,
+        window_days=window_days, stale_days=stale_days, comm_days=comm_days,
+        notifications=notifications if isinstance(notifications, list) else None,
+        pending_profiles=pending, pending_threshold=pending_threshold,
+        server_url=server_url if isinstance(server_url, dict) else None,
+    )
+
+
+def fetch_mdm_renewal_detail(profile_name: str | None, mgmt_id: str) -> tuple:
+    """Jamf's own renewal data for ONE stuck Mac (two read-only calls).
+
+    Returns (common_details, renewal_errors). `mdm-renewal get` answers 404
+    when nothing is recorded, which comes back here as None.
+    """
+    tail = ["--output", "json"] + _auth_args(profile_name)
+    base = ["jamf-cli", "pro"]
+    common = parse_json(run_cmd_maybe(
+        base + ["mdm-renewal-device-common-details", "get", mgmt_id] + tail))
+    errors = parse_json(run_cmd_maybe(base + ["mdm-renewal", "get", mgmt_id] + tail))
+    return common, errors
 
 
 def list_filevault_inventory(profile_name: str | None) -> list[dict[str, Any]]:
@@ -5328,6 +5424,41 @@ def main() -> int:
         action="store_true",
         default=False,
         help="Force a fresh fetch of SOFA device capability feeds, ignoring the 7-day cache.",
+    )
+    parser.add_argument(
+        "--mdm-window-days", dest="mdm_window_days", type=int, default=None,
+        help="MDM profile renewal window in days (default: read from the "
+             "tenant's MDM profile settings, else 180).",
+    )
+    parser.add_argument(
+        "--mdm-stale-days", dest="mdm_stale_days", type=int,
+        default=mdm.DEFAULT_STALE_DAYS,
+        help="Days without contact before a Mac counts as not checking in "
+             f"for the MDM renewal diagnostics (default {mdm.DEFAULT_STALE_DAYS}).",
+    )
+    parser.add_argument(
+        "--mdm-comm-days", dest="mdm_comm_days", type=int,
+        default=mdm.DEFAULT_COMM_DAYS,
+        help="Days a Renew MDM Profile command may stay pending/failed before "
+             f"it is flagged as a communication problem (default {mdm.DEFAULT_COMM_DAYS}).",
+    )
+    parser.add_argument(
+        "--mdm-pending-threshold", dest="mdm_pending_threshold", type=int,
+        default=mdm.DEFAULT_PENDING_THRESHOLD,
+        help="Pending profile installs on a checking-in Mac that signal an "
+             f"MDM/APNs problem (default {mdm.DEFAULT_PENDING_THRESHOLD}).",
+    )
+    parser.add_argument(
+        "--mdm-detail-max", dest="mdm_detail_max", type=int,
+        default=mdm.DEFAULT_DETAIL_MAX,
+        help="Stuck Macs to look up Jamf's renewal errors / flags for "
+             f"(2 calls each, default {mdm.DEFAULT_DETAIL_MAX}).",
+    )
+    parser.add_argument(
+        "--mdm-lookback-days", dest="mdm_lookback_days", type=int,
+        default=mdm.DEFAULT_LOOKBACK_DAYS,
+        help="How far back to look for Renew MDM Profile commands "
+             f"(default {mdm.DEFAULT_LOOKBACK_DAYS}).",
     )
     # MJT bridge: shell wrapper supplies these instead of --profile
     parser.add_argument("--url", default=None, help=argparse.SUPPRESS)
@@ -6691,6 +6822,29 @@ def _export_one(args, fmt, selected_sheets, terminal_dataset) -> int:
     else:
         computers = []
     _section_done("Computers found", len(computers))
+
+    # MDM profile / CA renewal context: one fetch per run, shared by every Mac
+    # in the health check loop and the fleet summary below.
+    _mdm_ctx = mdm.RenewalContext()
+    _mdm_verdicts: list[dict] = []
+    _mdm_detail_left = args.mdm_detail_max
+    _mdm_detail_skipped = 0
+    if _have_macos_fleet:
+        _section_start("Fetching MDM renewal settings, CA expiry and renew commands")
+        _mdm_ctx = build_mdm_renewal_context(
+            args.profile,
+            window_days=args.mdm_window_days,
+            stale_days=args.mdm_stale_days,
+            comm_days=args.mdm_comm_days,
+            lookback_days=args.mdm_lookback_days,
+            pending_threshold=args.mdm_pending_threshold,
+            mgmt_ids=[str((c.get("general") or {}).get("managementId") or "")
+                      for c in computers],
+        )
+        _section_done("Renew MDM Profile commands in lookback",
+                      len(_mdm_ctx.renew_by_mgmt))
+        for _note in _mdm_ctx.notes:
+            print(f"  ! MDM renewal: {_note}", file=sys.stderr)
     health_rows: list[list] = []
     macos_health_hyperlinks: dict[tuple[int, int], str] = {}
     # Serial numbers that landed in health_rows — used by the Managed Macs
@@ -6796,11 +6950,29 @@ def _export_one(args, fmt, selected_sheets, terminal_dataset) -> int:
 
         # Flags
         supervised       = general.get("supervised", None)
-        last_contact_ts  = _parse_dt(general.get("lastContactTime"))
-        mdm_expiry_ts    = _parse_dt(general.get("mdmProfileExpiration"))
+        # Jamf's current inventory schema uses lastContact / lastCheckIn;
+        # lastContactTime is the pre-V4 name.
+        _lc_dt           = mdm.last_contact_value(general)
+        last_contact_ts  = _lc_dt.timestamp() if _lc_dt else None
         now_ts           = datetime.now(_tz.utc).timestamp()
+        _mdm_v           = mdm.classify(
+            _mdm_ctx, mdm.parse_dt(general.get("mdmProfileExpiration")),
+            _lc_dt, general.get("managementId"),
+            managed=(general.get("remoteManagement") or {}).get("managed"),
+            mdm_capable=(general.get("mdmCapable") or {}).get("capable"),
+        )
+        # Stuck Macs: ask Jamf for its own renewal flags / recorded errors
+        # (two calls each, capped per run so a fleet-wide problem stays cheap).
+        if _mdm_v["pattern"] in mdm.DETAIL_PATTERNS and _mdm_detail_left <= 0:
+            _mdm_detail_skipped += 1
+        if _mdm_v["pattern"] in mdm.DETAIL_PATTERNS and _mdm_detail_left > 0:
+            _mdm_detail_left -= 1
+            _common, _errs = fetch_mdm_renewal_detail(
+                args.profile, str(general.get("managementId") or ""))
+            mdm.refine(_mdm_ctx, _mdm_v, _common, _errs)
+        _mdm_verdicts.append(_mdm_v)
 
-        mdm_expired      = (mdm_expiry_ts is not None and mdm_expiry_ts < now_ts)
+        mdm_expired      = (_mdm_v["pattern"] == mdm.EXPIRED)
         stale            = (last_contact_ts is not None and last_contact_ts < _cutoff)
         unsupervised     = (supervised is False)
         # ── OS support tier ───────────────────────────────────────────────
@@ -6977,7 +7149,20 @@ def _export_one(args, fmt, selected_sheets, terminal_dataset) -> int:
         if mdm_expired:
             issues_and_actions.append((
                 "MDM Expired",
-                "Re-enrol the Mac",
+                _mdm_v["advice"],
+            ))
+        elif _mdm_v["pattern"] in (mdm.OFFLINE, mdm.CA_LIMITING,
+                                    mdm.COMM_PROBLEM, mdm.NOT_TRIGGERED):
+            issues_and_actions.append((
+                f"MDM profile renewal: {_mdm_v['cause']} "
+                f"({_mdm_v['days_to_expiry']}d to expiry)",
+                _mdm_v["advice"],
+            ))
+        elif (_mdm_v["pattern"] == mdm.UNKNOWN
+              and (general.get("remoteManagement") or {}).get("managed")):
+            issues_and_actions.append((
+                f"MDM profile expiry unknown ({_mdm_v['unknown_reason']})",
+                "Update inventory on the Mac; re-enrol if it persists",
             ))
         if stale:
             _days_since = (
@@ -7076,7 +7261,14 @@ def _export_one(args, fmt, selected_sheets, terminal_dataset) -> int:
 
         # Enhance static actions with Ollama when available, injecting
         # hardware capability facts so the model knows the device's max OS.
-        if _use_ollama and _capability_index and model_identifier:
+        # MDM profile renewal advice is precise and procedural, so it is never
+        # rewritten (the model suggested 'profiles remove -all' for it).
+        _mdm_static_advice = _mdm_v["pattern"] in (
+            mdm.EXPIRED, mdm.OFFLINE, mdm.CA_LIMITING,
+            mdm.COMM_PROBLEM, mdm.NOT_TRIGGERED, mdm.UNKNOWN,
+        )
+        if (_use_ollama and _capability_index and model_identifier
+                and not _mdm_static_advice):
             _cap = _capability_index.get(model_identifier, os_version, model_name=model)
             enhanced = _ollama_health_actions(
                 comp_name, model, os_version, issues_str, actions_str,
@@ -7110,7 +7302,8 @@ def _export_one(args, fmt, selected_sheets, terminal_dataset) -> int:
         _stg = _c.get("storage") or {}
 
         # Stale (30d)
-        _lc = _parse_dt(_gen.get("lastContactTime"))
+        _lc_val = mdm.last_contact_value(_gen)
+        _lc = _lc_val.timestamp() if _lc_val else None
         if _lc is None or _lc < _stale_30d_cutoff:
             fleet_stale_30d += 1
 
@@ -7290,7 +7483,9 @@ def _export_one(args, fmt, selected_sheets, terminal_dataset) -> int:
                         or str(_ulc.get("username") or "").strip())
             _role    = _ea_value(_c, "Machine Role")
             _enrolled_dt = _short_date(_gen.get("lastEnrolledDate"))
-            _last_seen   = _short_date(_gen.get("lastContactTime"))
+            _last_seen   = _short_date(
+                (mdm.last_contact_value(_gen) or "") and
+                mdm.last_contact_value(_gen).isoformat())
 
             # Enrolment method — prefer the prestage objectName; fall back to
             # "User-Initiated Enrollment" when the objectType says so; else
@@ -7797,6 +7992,32 @@ def _export_one(args, fmt, selected_sheets, terminal_dataset) -> int:
         _psso_scope_str  = "-"
         _psso_auth_str   = "-"
 
+    # Fleet-level MDM profile renewal verdict (counts per pattern + conclusion)
+    _mdm_fleet = mdm.fleet_summary(_mdm_ctx, _mdm_verdicts)
+    _mdm_renewal_summary_rows: list[list] = []
+    if _mdm_verdicts:
+        _ca_txt = (_mdm_ctx.ca_not_after.strftime("%d %b %Y")
+                   + f" ({int(_mdm_ctx.ca_days_left)} days)"
+                   if _mdm_ctx.ca_not_after else "unknown")
+        _mdm_renewal_summary_rows = [
+            ["+ MDM Profile Renewal +",       ""],
+            ["Renewal Window",                f"{_mdm_ctx.window_days} days"],
+            ["Built-In CA Expiry",            _ca_txt],
+            ["Macs Inside Window",            str(_mdm_fleet["inside_window"])],
+            [f"Macs With {_mdm_ctx.pending_threshold}+ Pending Profile Installs",
+             str(_mdm_fleet["backlog"]) if _mdm_ctx.pending_known else "unknown"],
+            *[[f"   {mdm.PATTERN_LABELS[k]}", str(v)]
+              for k, v in _mdm_fleet["counts"].items()
+              if v and k != mdm.NOT_DUE],
+            ["Conclusion",                    _mdm_fleet["conclusion"]],
+            *[["Warning", f] for f in _mdm_fleet["flags"]],
+            *[["Note", n] for n in _mdm_ctx.notes],
+            *([["Note", f"Renewal detail looked up for {args.mdm_detail_max} stuck Macs; "
+                        f"{_mdm_detail_skipped} more not checked (raise --mdm-detail-max)"]]
+              if _mdm_detail_skipped else []),
+            ["", ""],
+        ]
+
     # Build vertical summary rows: [Setting, Value]
     summary_rows: list[list] = [
         ["Jamf Pro Instance",         _url_clean],
@@ -7813,6 +8034,7 @@ def _export_one(args, fmt, selected_sheets, terminal_dataset) -> int:
             ["Macs Without FileVault",    str(fleet_filevault_disabled)],
             ["Not Reporting (30 days)",   str(fleet_stale_30d)],
             ["", ""],
+            *_mdm_renewal_summary_rows,
         ] if _have_macos_fleet else []),
         # Mobile Fleet section only appears when there are managed iOS devices.
         *([
@@ -8531,7 +8753,9 @@ def _export_one(args, fmt, selected_sheets, terminal_dataset) -> int:
             _model   = str(_hw.get("model") or "").strip()
             _osver   = str(_osblk.get("version") or "").strip()
             _mgmt_id = str(_gen.get("managementId") or "").strip()
-            _last_seen = _msu_short_date(_gen.get("lastContactTime"))
+            _last_seen = _msu_short_date(
+                (mdm.last_contact_value(_gen) or "") and
+                mdm.last_contact_value(_gen).isoformat())
 
             # Machine Role from EA — same EA name as the Health Check sheet.
             def _ea_v(comp: dict[str, Any], ea_name: str) -> str:

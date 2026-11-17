@@ -49,6 +49,14 @@ blueprint_id_arg=""
 include_all=""
 output_dir=""
 stale_days=3
+# MDM profile renewal diagnostics (see _mdm_renewal.py). Window blank = read
+# the tenant setting (Settings > Global > MDM profile settings).
+mdm_window_days=""
+mdm_stale_days=14
+mdm_comm_days=3
+mdm_lookback_days=90
+mdm_pending_threshold=20
+mdm_detail_max=50
 dry_run=0
 returncode=0
 device_platform="computer"
@@ -69,6 +77,12 @@ while [[ "$#" -gt 0 ]]; do
         --per-declaration)    blueprint_id_arg="-" ;;
         --include-all-declarations) include_all=1 ;;
         --stale-days)         shift; stale_days="$1" ;;
+        --mdm-window-days)    shift; mdm_window_days="$1" ;;
+        --mdm-stale-days)     shift; mdm_stale_days="$1" ;;
+        --mdm-comm-days)      shift; mdm_comm_days="$1" ;;
+        --mdm-lookback-days)  shift; mdm_lookback_days="$1" ;;
+        --mdm-pending-threshold) shift; mdm_pending_threshold="$1" ;;
+        --mdm-detail-max)     shift; mdm_detail_max="$1" ;;
         --serial|--name|--name-match|--group|--all-devices)
             parse_target_arg "$@" || exit 1
             shift "$target_args_used"
@@ -85,6 +99,16 @@ while [[ "$#" -gt 0 ]]; do
             echo "  --include-all-declarations"
             echo "                           (per-declaration) include non-blueprint declarations"
             echo "  --stale-days N           Days without check-in counted as stale (default 3)"
+            echo ""
+            echo "MDM profile renewal diagnostics (read-only):"
+            echo "  --mdm-window-days N      Renewal window in days (default: read from the tenant, else 180)"
+            echo "  --mdm-stale-days N       Days without contact = not checking in (default 14)"
+            echo "  --mdm-comm-days N        Renew command pending/failed this long = comms problem (default 3)"
+            echo "  --mdm-lookback-days N    How far back to look for Renew MDM Profile commands (default 90)"
+            echo "  --mdm-pending-threshold N"
+            echo "                           Pending profile installs on a checking-in Mac that signal an"
+            echo "                           MDM/APNs problem (default 20)"
+            echo "  --mdm-detail-max N       Stuck Macs to look up renewal errors / flags for (2 calls each, default 50)"
             echo ""
             echo "Output:"
             echo "  -o  | --output-dir DIR   Where to save the report (prompts /tmp or ~/Desktop if omitted)"
@@ -112,6 +136,16 @@ if ! [[ "$stale_days" =~ ^[0-9]+$ ]]; then
     echo "ERROR: --stale-days needs a whole number of days."
     exit 1
 fi
+for _mdm_opt in mdm_stale_days mdm_comm_days mdm_lookback_days mdm_pending_threshold mdm_detail_max; do
+    if ! [[ "${!_mdm_opt}" =~ ^[0-9]+$ ]]; then
+        echo "ERROR: --${_mdm_opt//_/-} needs a whole number of days."
+        exit 1
+    fi
+done
+if [[ -n "$mdm_window_days" && ! "$mdm_window_days" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: --mdm-window-days needs a whole number of days."
+    exit 1
+fi
 
 interactive=1
 [[ "${no_interaction:-0}" -eq 1 || ! -t 0 || "${assume_yes:-0}" -eq 1 ]] && interactive=0
@@ -130,7 +164,8 @@ write_python_helpers() {
 """
 Per-declaration flatten (default mode). One row per declaration across devices.
 
-argv[1] = targets TSV (mgmtId, name, ddm, computerId, lastContactTime, osVersion, machineRole)
+argv[1] = targets TSV (mgmtId, name, ddm, computerId, lastContact, osVersion, machineRole,
+                    mdmProfileExpiration, managed, mdmCapable)
 argv[2] = directory of per-device status JSON files, named <mgmtId>.json
 argv[3] = output CSV path ("" for dry-run)
 argv[4] = "all" to include every declaration, else only Blueprint_* declarations
@@ -343,13 +378,61 @@ argv[4] = output CSV path ("" for dry-run / suspects mode)
 argv[5] = target blueprint ID (uuid)
 argv[6] = mode: "suspects" | "report"
 argv[7] = stale-days threshold (int) for the Likely Cause hint
+argv[8] = details CSV path ("" to skip)
+argv[6] mode may also be "mdm-detail": print the management IDs of stuck Macs
+argv[9] = MDM renewal context dir (settings.json, ca.json, renew-commands.json,
+          notifications.json, pending-profiles.json)
+env MDM_RENEWAL_DIR / MDM_WINDOW_DAYS / MDM_STALE_DAYS / MDM_COMM_DAYS /
+MDM_PENDING_THRESHOLD feed
+_mdm_renewal.py (shared with report-jamfpro-configuration.py)
 """
 import sys, json, os, re, csv
 from datetime import datetime, timezone
 from collections import Counter
 
+sys.path.insert(0, os.environ.get("MDM_RENEWAL_DIR", "."))
+import _mdm_renewal as mdm
+
 targets_path, status_dir, cmdhist_dir, out_path, bp_id, mode = sys.argv[1:7]
 stale_days = int(sys.argv[7]) if len(sys.argv) > 7 and sys.argv[7].isdigit() else 3
+mdm_dir = sys.argv[9] if len(sys.argv) > 9 else ""
+
+
+def load_json_file(name):
+    if not mdm_dir:
+        return None
+    try:
+        with open(os.path.join(mdm_dir, name)) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def load_detail(mgmt, kind):
+    """Per-Mac renewal detail written by fetch_mdm_detail, or None."""
+    return load_json_file(os.path.join("detail", f"{mgmt}.{kind}.json"))
+
+
+def env_int(name, default=None):
+    v = os.environ.get(name, "")
+    return int(v) if v.isdigit() else default
+
+
+_cmds = load_json_file("renew-commands.json")
+_notifs = load_json_file("notifications.json")
+_pending = load_json_file("pending-profiles.json")
+mdm_ctx = mdm.RenewalContext(
+    settings=load_json_file("settings.json"),
+    ca=load_json_file("ca.json"),
+    commands=_cmds if isinstance(_cmds, list) else None,
+    notifications=_notifs if isinstance(_notifs, list) else None,
+    pending_profiles=_pending if isinstance(_pending, list) else None,
+    pending_threshold=env_int("MDM_PENDING_THRESHOLD", mdm.DEFAULT_PENDING_THRESHOLD),
+    server_url=load_json_file("server-url.json"),
+    window_days=env_int("MDM_WINDOW_DAYS"),
+    stale_days=env_int("MDM_STALE_DAYS", mdm.DEFAULT_STALE_DAYS),
+    comm_days=env_int("MDM_COMM_DAYS", mdm.DEFAULT_COMM_DAYS),
+)
 
 
 # Values look like "{k=v, reasons=[{details={...}}], ...},{...}"; predicates
@@ -518,7 +601,24 @@ def days_since(s):
     return (datetime.now(timezone.utc) - dt).total_seconds() / 86400.0
 
 
-def likely_cause(status, last_contact, pending, failed):
+def tri(v):
+    """'true' / 'false' / '' from the targets TSV to True / False / None."""
+    return True if v == "true" else (False if v == "false" else None)
+
+
+def renewal_text(v):
+    """Cause + advice for a classify() verdict worth showing, else ''."""
+    if v["pattern"] in (mdm.NOT_DUE, mdm.IN_PROGRESS):
+        return ""
+    if v["pattern"] == mdm.UNKNOWN:
+        return f"MDM profile status unknown ({v['unknown_reason']})"
+    text = v["cause"]
+    if v["advice"]:
+        text += f". {v['advice']}"
+    return text
+
+
+def likely_cause(status, last_contact, pending, failed, verdict=None):
     if status == "Deployed":
         return ""
     if status == "DDM off":
@@ -528,6 +628,11 @@ def likely_cause(status, last_contact, pending, failed):
     if status == "Inactive":
         return ("Activation predicate not met on this device (blueprint targets a "
                 "different OS / model / version) - not expected to apply")
+    # an expired MDM profile explains everything else, so say it first
+    # a stuck renewal or big profile backlog on a checking-in Mac is a stronger
+    # explanation than a generic "pending commands" count
+    if verdict and verdict["pattern"] in (mdm.EXPIRED, mdm.COMM_PROBLEM):
+        return renewal_text(verdict)
     d = days_since(last_contact)
     if d is not None and d > stale_days:
         return f"Not checked in for ~{int(d)}d (stale) - force check-in"
@@ -535,8 +640,15 @@ def likely_cause(status, last_contact, pending, failed):
         return f"{failed} failed command(s) blocking - clear command queue"
     if pending and pending > 0:
         return f"{pending} pending command(s) - awaiting device sync / Blank Push"
-    return ("Checks in, no stuck commands - likely expired/invalid MDM profile "
-            "blocking DDM; verify enrollment/MDM profile and re-enroll if needed")
+    if verdict:
+        renewal = renewal_text(verdict)
+        if renewal:
+            return f"Checks in, no stuck commands - {renewal}"
+        if verdict["pattern"] in (mdm.NOT_DUE, mdm.IN_PROGRESS):
+            return ("Checks in, no stuck commands - MDM profile is not near expiry "
+                    f"({verdict['days_to_expiry']}d left); verify enrollment/MDM sync")
+    return ("Checks in, no stuck commands - MDM profile status unknown; "
+            "verify enrollment/MDM profile and re-enroll if needed")
 
 
 targets = []
@@ -553,6 +665,9 @@ with open(targets_path) as f:
             "last": p[4] if len(p) > 4 else "",
             "osver": p[5] if len(p) > 5 else "",
             "role": p[6] if len(p) > 6 else "",
+            "expiry": p[7] if len(p) > 7 else "",
+            "managed": tri(p[8] if len(p) > 8 else ""),
+            "capable": tri(p[9] if len(p) > 9 else ""),
         })
 
 for t in targets:
@@ -579,18 +694,43 @@ if mode == "suspects":
 
 rows = []
 counts = Counter()
+verdicts = []
 for t in targets:
     counts[t["status"]] += 1
     pending, failed = count_commands(t["cid"])
-    cause = likely_cause(t["status"], t["last"], pending, failed)
+    verdict = mdm.classify(mdm_ctx, mdm.parse_dt(t["expiry"]),
+                           mdm.parse_dt(t["last"]), t["mgmt"],
+                           managed=t["managed"], mdm_capable=t["capable"])
+    if mode == "mdm-detail":
+        if verdict["pattern"] in mdm.DETAIL_PATTERNS:
+            print(t["mgmt"])
+        continue
+    if verdict["pattern"] in mdm.DETAIL_PATTERNS:
+        mdm.refine(mdm_ctx, verdict, load_detail(t["mgmt"], "common"),
+                   load_detail(t["mgmt"], "errors"))
+    verdicts.append(verdict)
+    cause = likely_cause(t["status"], t["last"], pending, failed, verdict)
+    # Device Reasons keeps the declaration reasons and adds the MDM profile
+    # verdict for every Mac that needs attention, whatever the blueprint status.
+    renewal = renewal_text(verdict)
+    reasons = [x for x in (t["reason"], "" if renewal in cause else renewal) if x]
+    if verdict["pattern"] == mdm.UNKNOWN:
+        expiry_cell, days_cell = "unknown", f"unknown ({verdict['unknown_reason']})"
+    else:
+        expiry_cell = fmt_dt(t["expiry"])
+        days_cell = verdict["days_to_expiry"]
     rows.append([
         t["name"], t["mgmt"], t["osver"], t["role"], t["status"],
         fmt_dt(t["last"]),
         "" if pending is None else pending,
         "" if failed is None else failed,
         cause,
-        t["reason"],
+        " | ".join(reasons),
+        expiry_cell, days_cell,
     ])
+
+if mode == "mdm-detail":
+    sys.exit(0)
 
 if out_path:
     order = {"Failed": 0, "Absent": 1, "Pending": 2, "Mixed": 3, "DDM off": 4,
@@ -609,6 +749,8 @@ if out_path:
     keep_reasons = any(r[9] for r in rows)
     if keep_reasons:
         header.append("Device Reasons")
+    # new columns go last so every existing column keeps its position
+    header += ["MDM Profile Expiry", "Days To Expiry"]
 
     def project(r):
         out = [r[0], r[2], r[3], bp_id, r[4], r[5]]
@@ -619,6 +761,7 @@ if out_path:
         out.append(r[8])
         if keep_reasons:
             out.append(r[9])
+        out += [r[10], r[11]]
         return out
 
     with open(out_path, "w", newline="") as f:
@@ -700,6 +843,18 @@ summary = {
     "status_breakdown": dict(counts.most_common()),
     "not_deployed": sum(v for k, v in counts.items() if k not in ("Deployed", "Inactive")),
 }
+fleet = mdm.fleet_summary(mdm_ctx, verdicts)
+summary["mdm_renewal"] = {
+    "window_days": mdm_ctx.window_days,
+    "ca_expiry": mdm_ctx.ca_not_after.strftime("%Y-%m-%d") if mdm_ctx.ca_not_after else "unknown",
+    "inside_window": fleet["inside_window"],
+    "pending_backlog": fleet["backlog"],
+    "pending_threshold": mdm_ctx.pending_threshold,
+    "patterns": {mdm.PATTERN_LABELS[k]: v for k, v in fleet["counts"].items() if v},
+    "conclusion": fleet["conclusion"],
+    "flags": fleet["flags"],
+    "notes": mdm_ctx.notes,
+}
 print(json.dumps(summary))
 PYEOF
 
@@ -750,7 +905,8 @@ PYEOF
 }
 
 # Fill $targets_file (mgmtId, name, ddm, computerId, lastContact, osVersion,
-# machineRole) for the chosen targets on the current instance.
+# machineRole, mdmProfileExpiration, managed, mdmCapable) for the chosen
+# targets on the current instance.
 resolve_targets() {
     local members_file="${inst_workdir}/members.txt" inventory_json="${inst_workdir}/inventory.json" n
     : > "$members_file"
@@ -778,9 +934,12 @@ resolve_targets() {
         return 1
     fi
 
-    J_MODE="$target_mode" J_VALUES=$(printf '%s\n' "${target_values[@]}") /usr/bin/python3 - \
+    J_MODE="$target_mode" J_VALUES=$(printf '%s\n' "${target_values[@]}") \
+        MDM_RENEWAL_DIR="$this_script_dir" /usr/bin/python3 - \
         "$inventory_json" "$members_file" > "$targets_file" 2>/dev/null <<'PY'
 import json, os, sys
+sys.path.insert(0, os.environ["MDM_RENEWAL_DIR"])
+import _mdm_renewal as mdm
 inv = json.load(open(sys.argv[1]))
 members = {l.strip() for l in open(sys.argv[2]) if l.strip()}
 mode = os.environ.get("J_MODE", "all")
@@ -800,6 +959,11 @@ def ea_val(r, ea_name):
     return ""
 def clean(s):
     return str(s).replace("\t", " ").replace("\n", " ").replace("\r", " ")
+def tri(v):
+    return "true" if v is True else ("false" if v is False else "")
+def last_contact_iso(r):
+    dt = mdm.last_contact_value(r.get("general"))
+    return dt.isoformat() if dt else ""
 for r in recs if isinstance(recs, list) else []:
     if not isinstance(r, dict):
         continue
@@ -817,9 +981,12 @@ for r in recs if isinstance(recs, list) else []:
     ddm = g(r, "general", "declarativeDeviceManagementEnabled")
     ddm = "true" if ddm is True else ("false" if ddm is False else "")
     print("\t".join([clean(g(r, "general", "managementId") or ""), clean(name), ddm, cid,
-                     clean(g(r, "general", "lastContactTime") or ""),
+                     clean(last_contact_iso(r)),
                      clean(g(r, "operatingSystem", "version") or ""),
-                     clean(ea_val(r, "machine role"))]))
+                     clean(ea_val(r, "machine role")),
+                     clean(g(r, "general", "mdmProfileExpiration") or ""),
+                     tri(g(r, "general", "remoteManagement", "managed")),
+                     tri(g(r, "general", "mdmCapable", "capable"))]))
 PY
 
     n=$(/usr/bin/grep -c . "$targets_file" 2>/dev/null || true)
@@ -828,6 +995,95 @@ PY
         return 1
     fi
     echo "   ${n} target computer(s)."
+}
+
+# MDM renewal context, fetched once per instance (not per Mac): tenant renewal
+# settings, built-in CA expiry and every Renew MDM Profile command in the
+# lookback period. A Renew MDM Profile is an INSTALL_PROFILE with profileId -20.
+# Read-only. Anything that fails is simply left out; _mdm_renewal.py reports
+# the gap and the report says "unknown" instead of guessing.
+fetch_mdm_renewal_context() {
+    local since
+    mdm_dir="${inst_workdir}/mdm"
+    /bin/mkdir -p "$mdm_dir"
+    since=$(/bin/date -u -v-"${mdm_lookback_days}"d +%Y-%m-%dT%H:%M:%SZ)
+    echo "   Fetching MDM renewal settings, CA expiry and Renew MDM Profile commands..."
+    jc pro device-communication-settings get --output json --quiet --no-hints \
+        > "${mdm_dir}/settings.json" 2>/dev/null
+    jc pro certificate-authority active --output json --quiet --no-hints \
+        > "${mdm_dir}/ca.json" 2>/dev/null
+    jc pro mdm list --page-size 2000 --output json --quiet --no-hints \
+        --filter "command==INSTALL_PROFILE;profileId==-20;dateSent=ge=${since}" \
+        > "${mdm_dir}/renew-commands.json" 2>/dev/null
+    # tenant-wide APNs / built-in CA alerts (empty list = healthy)
+    jc pro jamf-pro-notifications list --output json --quiet --no-hints \
+        > "${mdm_dir}/notifications.json" 2>/dev/null
+    jc pro jamf-pro-server-url get --output json --quiet --no-hints \
+        > "${mdm_dir}/server-url.json" 2>/dev/null
+    fetch_pending_profiles
+    fetch_mdm_detail
+}
+
+# Run pivot.py with the MDM renewal settings. $1.. are pivot.py's arguments.
+run_mdm_pivot() {
+    MDM_RENEWAL_DIR="$this_script_dir" MDM_WINDOW_DAYS="$mdm_window_days" \
+        MDM_STALE_DAYS="$mdm_stale_days" MDM_COMM_DAYS="$mdm_comm_days" \
+        MDM_PENDING_THRESHOLD="$mdm_pending_threshold" \
+        /usr/bin/python3 "${workdir}/pivot.py" "$@"
+}
+
+# For the Macs that look stuck (renewal not triggered / communication problem),
+# ask Jamf for its own renewal flags and any recorded renewal errors. Two calls
+# per Mac, capped at $mdm_detail_max so a fleet-wide problem stays cheap.
+fetch_mdm_detail() {
+    local ids total n=0 mgmt
+    /bin/mkdir -p "${mdm_dir}/detail"
+    ids=$(run_mdm_pivot "$targets_file" "$status_dir" "$cmdhist_dir" "" \
+        "$blueprint_id" "mdm-detail" "$stale_days" "" "$mdm_dir" 2>/dev/null)
+    total=$(printf '%s\n' "$ids" | /usr/bin/grep -c . || true)
+    [[ "${total:-0}" -eq 0 ]] && return
+    if [[ "$total" -gt "$mdm_detail_max" ]]; then
+        echo "   ${total} stuck Macs; looking up detail for the first ${mdm_detail_max} (--mdm-detail-max)."
+        ids=$(printf '%s\n' "$ids" | /usr/bin/head -n "$mdm_detail_max")
+        total="$mdm_detail_max"
+    fi
+    while IFS= read -r mgmt; do
+        [[ -z "$mgmt" ]] && continue
+        n=$((n + 1))
+        printf '\r\033[K   Reading MDM renewal detail: %d of %d' "$n" "$total"
+        jc pro mdm-renewal-device-common-details get "$mgmt" --output json --quiet --no-hints \
+            > "${mdm_dir}/detail/${mgmt}.common.json" 2>/dev/null
+        jc pro mdm-renewal get "$mgmt" --output json --quiet --no-hints \
+            > "${mdm_dir}/detail/${mgmt}.errors.json" 2>/dev/null
+    done <<< "$ids"
+    echo
+}
+
+# Pending profile installs for the target Macs only. Up to ~200 targets: scoped
+# queries of 50 management IDs each; above that one fleet-wide query is cheaper.
+# The result is one JSON array, or the literal null if any query failed.
+fetch_pending_profiles() {
+    local ids_file="${mdm_dir}/target-ids.txt" part_dir="${mdm_dir}/pending-parts" n filter f
+    /bin/mkdir -p "$part_dir"
+    /usr/bin/awk -F'\t' 'NF && $1 != "" {print $1}' "$targets_file" > "$ids_file"
+    n=$(/usr/bin/grep -c . "$ids_file")
+    if [[ "${n:-0}" -gt 200 ]]; then
+        jc pro mdm list --page-size 2000 --output json --quiet --no-hints \
+            --filter "status==Pending;command==INSTALL_PROFILE" \
+            > "${part_dir}/part-0.json" 2>/dev/null
+    else
+        n=0
+        while IFS= read -r batch; do
+            n=$((n + 1))
+            filter="clientManagementId=in=(${batch});status==Pending;command==INSTALL_PROFILE"
+            jc pro mdm list --page-size 2000 --output json --quiet --no-hints \
+                --filter "$filter" > "${part_dir}/part-${n}.json" 2>/dev/null
+        done < <(/usr/bin/awk '{printf "%s%s", (NR > 1 ? (NR % 50 == 1 ? "\n" : ",") : ""), $0}
+                                END {print ""}' "$ids_file")
+    fi
+    "$jq_bin" -s 'if length > 0 and all(.[]; type == "array") then add else null end' \
+        "${part_dir}"/part-*.json > "${mdm_dir}/pending-profiles.json" 2>/dev/null \
+        || echo null > "${mdm_dir}/pending-profiles.json"
 }
 
 fetch_statuses() {
@@ -965,9 +1221,10 @@ aggregate_and_report() {
     [[ -n "$blueprint_id" && $dry_run -eq 0 ]] && details_csv="${csv_file%.csv}_details.csv"
 
     if [[ -n "$blueprint_id" ]]; then
-        summary_json=$(/usr/bin/python3 "${workdir}/pivot.py" \
+        summary_json=$(run_mdm_pivot \
             "$targets_file" "$status_dir" "$cmdhist_dir" \
-            "$out_arg" "$blueprint_id" "report" "$stale_days" "${details_csv}" 2>"${inst_workdir}/aggregate.log")
+            "$out_arg" "$blueprint_id" "report" "$stale_days" "${details_csv}" \
+            "${mdm_dir:-}" 2>"${inst_workdir}/aggregate.log")
     else
         [[ "$include_all" -eq 1 ]] && mode_arg="all"
         summary_json=$(/usr/bin/python3 "${workdir}/aggregate.py" \
@@ -988,6 +1245,19 @@ if "blueprint_id" in s:
     print(f"   Blueprint:                {s['blueprint_id']}")
     print(f"   Target computers:         {s['devices_total']}")
     print(f"   Not fully deployed:       {s['not_deployed']}")
+    m = s.get("mdm_renewal")
+    if m:
+        print(f"   MDM renewal window:       {m['window_days']}d (built-in CA expires {m['ca_expiry']})")
+        print(f"   Inside renewal window:    {m['inside_window']}")
+        print(f"   Pending-profile backlog:  {m['pending_backlog']} Mac(s) with "
+              f"{m['pending_threshold']}+ pending profile installs")
+        for label, count in m["patterns"].items():
+            print(f"      {label:36s} {count}")
+        print(f"   MDM renewal conclusion:   {m['conclusion']}")
+        for flag in m["flags"]:
+            print(f"      ! {flag}")
+        for note in m["notes"]:
+            print(f"      note: {note}")
 else:
     print(f"   Target computers:         {s['devices_total']}")
     print(f"   Computers with failures:  {s['devices_with_failures']}")
@@ -1114,6 +1384,7 @@ process_instance() {
     status_dir="${inst_workdir}/status"
     cmdhist_dir="${inst_workdir}/cmdhist"
     /bin/mkdir -p "$status_dir" "$cmdhist_dir"
+    mdm_dir=""
 
     # blueprint IDs differ per instance, so pick per instance unless given
     blueprint_id=""
@@ -1129,6 +1400,7 @@ process_instance() {
     include_all="${include_all:-0}"
     [[ -n "$blueprint_id" && $dry_run -eq 0 ]] && fetch_declaration_payloads
     [[ -n "$blueprint_id" ]] && fetch_command_history
+    [[ -n "$blueprint_id" ]] && fetch_mdm_renewal_context
     aggregate_and_report
 }
 
