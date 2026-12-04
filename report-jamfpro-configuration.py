@@ -1450,7 +1450,7 @@ def fetch_instance_overview(profile_name: str | None) -> dict[str, str]:
 
 def fetch_jamf_pro_version(profile_name: str | None) -> str:
     """Return the clean Jamf Pro version string (strips build suffix)."""
-    cmd = ["jamf-cli", "pro", "jamf-pro-versions", "list", "--output", "json"]
+    cmd = ["jamf-cli", "pro", "jamf-pro-version", "list", "--output", "json"]
     cmd.extend(_auth_args(profile_name))
     data = parse_json(run_cmd_maybe(cmd))
     if isinstance(data, dict):
@@ -1463,15 +1463,15 @@ def fetch_jamf_pro_version(profile_name: str | None) -> str:
 def fetch_laps_settings(profile_name: str | None) -> dict[str, Any]:
     """Return Jamf Pro LAPS settings as a flat dict.
 
-    Calls `pro local-admin-passwords settings`. Returns {} on any failure so
+    Calls `pro local-admin-password settings get`. Returns {} on any failure so
     the rest of the report can continue.
 
     Typical keys (Jamf Pro 11.x):
       autoDeployEnabled, passwordRotationTime, autoExpirationTime,
       autoRotateEnabled, autoRotateExpirationTime
     """
-    cmd = ["jamf-cli", "pro", "local-admin-passwords", "settings",
-           "--output", "json"]
+    cmd = ["jamf-cli", "pro", "local-admin-password", "settings",
+           "get", "--output", "json"]
     cmd.extend(_auth_args(profile_name))
     data = parse_json(run_cmd_maybe(cmd))
     return data if isinstance(data, dict) else {}
@@ -1486,8 +1486,12 @@ def fetch_sso_settings(profile_name: str | None) -> dict[str, Any]:
 
 
 def fetch_cloud_ldap_servers(profile_name: str | None) -> list[dict[str, Any]]:
-    """Return all configured Cloud Identity Provider (Cloud LDAP) configs."""
-    cmd = ["jamf-cli", "pro", "cloud-ldaps", "get", "--output", "json"]
+    """Return all LDAP and Cloud Identity Provider servers (id + name).
+
+    `pro cloud-ldap get` needs an id and there is no cloud-idp list command,
+    so use `pro ldap servers`, which lists on-prem LDAP and cloud IdPs.
+    """
+    cmd = ["jamf-cli", "pro", "ldap", "servers", "--output", "json"]
     cmd.extend(_auth_args(profile_name))
     data = parse_json(run_cmd_maybe(cmd))
     if isinstance(data, list):
@@ -1503,12 +1507,12 @@ def fetch_cloud_ldap_servers(profile_name: str | None) -> list[dict[str, Any]]:
 def fetch_active_alerts(profile_name: str | None) -> list[str]:
     """Return the active Jamf Pro alerts/notifications as a list of strings.
 
-    Calls `pro notifications list`. Each item is normalised to a human-
+    Calls `pro jamf-pro-notifications list`. Each item is normalised to a human-
     readable label using the `type` field plus relevant `params` (e.g.
     expiring-certificate alerts get the cert name and expiry date).
     Returns [] on any failure so the rest of the summary still renders.
     """
-    cmd = ["jamf-cli", "pro", "notifications", "list", "--output", "json"]
+    cmd = ["jamf-cli", "pro", "jamf-pro-notifications", "list", "--output", "json"]
     cmd.extend(_auth_args(profile_name))
     data = parse_json(run_cmd_maybe(cmd))
     if isinstance(data, dict):
@@ -1554,7 +1558,7 @@ def fetch_jamf_connect_deployments(profile_name: str | None) -> int:
     Jamf Connect deployments are tied to config profiles; the API exposes
     one entry per profile that includes a Connect config block.
     """
-    cmd = ["jamf-cli", "pro", "jamf-connects", "list", "--all",
+    cmd = ["jamf-cli", "pro", "jamf-connect", "list", "--all",
            "--output", "json"]
     cmd.extend(_auth_args(profile_name))
     data = parse_json(run_cmd_maybe(cmd))
@@ -1577,7 +1581,7 @@ def fetch_jamf_protect_status(profile_name: str | None) -> dict[str, Any]:
 
 def fetch_jamf_protect_plans(profile_name: str | None) -> list[dict[str, Any]]:
     """Return the synced Jamf Protect Plans (with associated config-profile info)."""
-    cmd = ["jamf-cli", "pro", "jamf-protect-plans", "list", "--output", "json"]
+    cmd = ["jamf-cli", "pro", "jamf-protect", "list", "--output", "json"]
     cmd.extend(_auth_args(profile_name))
     data = parse_json(run_cmd_maybe(cmd))
     if isinstance(data, list):
@@ -1733,10 +1737,8 @@ def get_policy_scope_json(policy_id: int, profile_name: str | None) -> dict[str,
 def list_classic_printers(profile_name: str | None) -> list[dict[str, Any]]:
     """Return printers configured in Jamf Pro via the Classic API.
 
-    Tries `pro classic-printers list` first (the conventional jamf-cli noun);
-    if that fails (the noun isn't shipped in all jamf-cli builds yet), falls
-    back to the raw `/JSSResource/printers` endpoint via `pro raw GET`.
-    Returns [] silently on failure so the rest of the export still runs.
+    Uses `pro classic-printers list`. Returns [] silently on failure so the
+    rest of the export still runs.
 
     Each entry is normalised to a dict with at least `id` and `name`. Detail
     fields (uri, model, location, cups_name, make_default, use_generic) are
@@ -1754,15 +1756,6 @@ def list_classic_printers(profile_name: str | None) -> list[dict[str, Any]]:
         items = data
     elif isinstance(data, dict):
         items = data.get("printers") or data.get("results") or []
-
-    # Raw fallback when the modern noun isn't present in this jamf-cli build.
-    if not items:
-        raw_cmd = ["jamf-cli", "pro", "raw", "GET",
-                   "/JSSResource/printers", "--output", "json"]
-        raw_cmd.extend(_auth_args(profile_name))
-        raw_data = parse_json(run_cmd_maybe(raw_cmd))
-        if isinstance(raw_data, dict):
-            items = raw_data.get("printers") or []
 
     for it in items:
         if not isinstance(it, dict):
@@ -1784,9 +1777,7 @@ def list_classic_printers(profile_name: str | None) -> list[dict[str, Any]]:
 def get_classic_printer_json(printer_id: int, profile_name: str | None) -> dict[str, Any]:
     """Return the full detail for a single classic printer.
 
-    Tries `pro classic-printers get <id>` first; falls back to
-    `pro raw GET /JSSResource/printers/id/<id>` when the noun is missing.
-    Returns {} on failure.
+    Uses `pro classic-printers get <id>`. Returns {} on failure.
     """
     cmd = ["jamf-cli", "pro", "classic-printers", "get",
            str(printer_id), "--output", "json"]
@@ -1796,17 +1787,6 @@ def get_classic_printer_json(printer_id: int, profile_name: str | None) -> dict[
         # API may return the body directly or wrapped under "printer".
         inner = data.get("printer")
         return inner if isinstance(inner, dict) else data
-
-    raw_cmd = ["jamf-cli", "pro", "raw", "GET",
-               f"/JSSResource/printers/id/{printer_id}",
-               "--output", "json"]
-    raw_cmd.extend(_auth_args(profile_name))
-    raw_data = parse_json(run_cmd_maybe(raw_cmd))
-    if isinstance(raw_data, dict):
-        inner = raw_data.get("printer")
-        if isinstance(inner, dict):
-            return inner
-        return raw_data
     return {}
 
 
@@ -3819,9 +3799,24 @@ def extract_policy_scripts(policy_json: dict[str, Any], raw_xml: Any) -> list[di
 
 def list_vpp_macos_apps(profile_name: str | None) -> list[dict[str, Any]]:
     # Preferred modern endpoint path.
-    cmd = ["jamf-cli", "pro", "vpp-locations", "content", "--all", "--output", "json"]
-    cmd.extend(_auth_args(profile_name))
-    data = parse_json(run_cmd_maybe(cmd))
+    # `content` takes one location id, so list the locations first.
+    loc_cmd = ["jamf-cli", "pro", "volume-purchasing-locations", "list",
+               "--all", "--output", "json"]
+    loc_cmd.extend(_auth_args(profile_name))
+    locs = parse_json(run_cmd_maybe(loc_cmd))
+    if isinstance(locs, dict):
+        locs = locs.get("results") or []
+    data = []
+    for loc in locs if isinstance(locs, list) else []:
+        loc_id = loc.get("id") if isinstance(loc, dict) else None
+        if loc_id is None:
+            continue
+        cmd = ["jamf-cli", "pro", "volume-purchasing-locations", "content",
+               str(loc_id), "--all", "--output", "json"]
+        cmd.extend(_auth_args(profile_name))
+        content = parse_json(run_cmd_maybe(cmd))
+        if content is not None:
+            data.append(content)
 
     entries: list[dict[str, Any]] = []
 
@@ -4161,7 +4156,7 @@ def fetch_user_accounts(profile_name: str | None) -> list[dict[str, Any]]:
     Used to derive Total / LDAP / Local counts for the summary sheet. We do
     NOT surface the local account names in any sheet — only counts.
     """
-    cmd = ["jamf-cli", "pro", "user-accounts", "list", "--all", "--output", "json"]
+    cmd = ["jamf-cli", "pro", "accounts", "list", "--all", "--output", "json"]
     cmd.extend(_auth_args(profile_name))
     data = parse_json(run_cmd_maybe(cmd))
     if isinstance(data, list):
@@ -4245,7 +4240,7 @@ def list_computers_inventory(
         sections.append("USER_AND_LOCATION")
     if include_extension_attributes:
         sections.append("EXTENSION_ATTRIBUTES")
-    cmd = ["jamf-cli", "pro", "computers-inventory", "list", "--all", "--output", "json"]
+    cmd = ["jamf-cli", "pro", "computer-inventory", "list", "--all", "--output", "json"]
     for s in sections:
         cmd.extend(["--section", s])
     cmd.extend(_auth_args(profile_name))
@@ -4337,17 +4332,17 @@ def fetch_mdm_renewal_detail(profile_name: str | None, mgmt_id: str) -> tuple:
 def list_filevault_inventory(profile_name: str | None) -> list[dict[str, Any]]:
     """Bulk-fetch FileVault info (including Personal Recovery Key) for all Macs.
 
-    The PRK is NOT returned by `pro computers-inventory list` even with
+    The PRK is NOT returned by `pro computer-inventory list` even with
     --section DISK_ENCRYPTION — that section only carries the encryption
     state. The PRK lives behind the dedicated endpoint exposed as
-    `pro computers-inventory filevault`, which is paginated and returns one
+    `pro computer-inventory filevault`, which is paginated and returns one
     entry per computer keyed by computerId.
 
     Returns a list of dicts. Each dict has at least: computerId, name,
     personalRecoveryKey (when the API role allows), bootPartitionEncryptionDetails,
     individualRecoveryKeyValidityStatus, institutionalRecoveryKeyPresent.
     """
-    cmd = ["jamf-cli", "pro", "computers-inventory", "filevault",
+    cmd = ["jamf-cli", "pro", "computer-inventory", "filevault",
            "--all", "--output", "json"]
     cmd.extend(_auth_args(profile_name))
     data = parse_json(run_cmd_maybe(cmd))
@@ -4375,8 +4370,8 @@ def list_laps_accounts_for_device(
     """
     if not management_id:
         return []
-    cmd = ["jamf-cli", "pro", "local-admin-passwords", "accounts",
-           "get", management_id, "--output", "json"]
+    cmd = ["jamf-cli", "pro", "local-admin-password", "accounts",
+           management_id, "--output", "json"]
     cmd.extend(_auth_args(profile_name))
     data = parse_json(run_cmd_maybe(cmd))
     if isinstance(data, list):
@@ -4399,12 +4394,12 @@ def list_laps_accounts_for_device(
 #   2. `pro report update-status --scan-failures` — curated devices with
 #      update-related issues including the failure reason where Jamf knows
 #      it. Cheaper than walking every device individually.
-#   3. `pro ddm-statuss status-items --id <clientManagementId>` — per-device
+#   3. `pro declarative-device-management status-items <clientManagementId>` — per-device
 #      Declarative Device Management status. This drives the Blueprint
 #      Status column and exposes invalid declarations (DDM equivalent of
 #      "deploy failed"). Per memory: this endpoint can need Platform
 #      Gateway auth on some tenants; we treat failures as a soft miss.
-#   4. `pro mdm-commands list --filter clientManagementId==<id>;status==FAILED`
+#   4. `pro mdm list --filter clientManagementId==<id>;status==Error`
 #      — the "event store" the user mentioned. Recent FAILED MDM commands
 #      give us per-device context to enrich the Issues column when the
 #      update-status report only carries a generic error code.
@@ -4461,7 +4456,7 @@ def report_update_status_failures(profile_name: str | None) -> list[dict[str, An
 
 def get_ddm_status_items(client_management_id: str,
                          profile_name: str | None) -> list[dict[str, Any]]:
-    """Per-device DDM status — `pro ddm-statuss status-items --id <cmid>`.
+    """Per-device DDM status — `pro declarative-device-management status-items <cmid>`.
 
     Returns the raw status-items list. The "management.declarations.*" keys
     carry per-blueprint validity info; the caller summarises them with
@@ -4472,8 +4467,8 @@ def get_ddm_status_items(client_management_id: str,
     if not client_management_id:
         return []
     cmd = [
-        "jamf-cli", "pro", "ddm-statuss", "status-items",
-        "--id", str(client_management_id), "--output", "json",
+        "jamf-cli", "pro", "declarative-device-management", "status-items",
+        str(client_management_id), "--output", "json",
     ]
     cmd.extend(_auth_args(profile_name))
     data = parse_json(run_cmd_maybe(cmd))
@@ -4496,14 +4491,15 @@ def list_mdm_command_failures_for_device(
     source. Used to add specific context to the Issues column when the
     report-update-status row only carries a generic error code.
 
-    `--filter` syntax: `clientManagementId==<id>;status==FAILED`. Limit to
+    `--filter` syntax: `clientManagementId==<id>;status==Error` (valid status values:
+    Pending, Acknowledged, NotNow, Error). Limit to
     the most recent few so the column stays readable.
     """
     if not client_management_id:
         return []
     cmd = [
-        "jamf-cli", "pro", "mdm-commands", "list",
-        "--filter", f"clientManagementId=={client_management_id};status==FAILED",
+        "jamf-cli", "pro", "mdm", "list",
+        "--filter", f"clientManagementId=={client_management_id};status==Error",
         "--limit", str(limit),
         "--sort", "dateSent:desc",
         "--output", "json",
@@ -4606,7 +4602,7 @@ _MSU_REMEDIATION_RULES: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"not.*capable|not.*supported|model.*incompat|hardware.*incompat", re.IGNORECASE),
      "Device hardware can't run the requested OS version. Update the plan to a version this model supports, or retire/replace the device."),
     (re.compile(r"apns|push.*cert|push.*notification", re.IGNORECASE),
-     "APNs push delivery failed for this device. Verify the Push Certificate in Jamf Pro hasn't lapsed, and try `pro computers blank-push` to wake the device."),
+     "APNs push delivery failed for this device. Verify the Push Certificate in Jamf Pro hasn't lapsed, and try `pro computer-inventory blank-push` to wake the device."),
     (re.compile(r"plan.{0,15}fail|failed.{0,5}plan", re.IGNORECASE),
      "Plan failed during install. Inspect the device's recent MDM command history for the specific reason; common causes include user cancellation, low storage, or APNs delivery."),
 ]
@@ -5617,7 +5613,7 @@ def _export_one(args, fmt, selected_sheets, terminal_dataset) -> int:
     # tenant where overview returned 0 for both Managed Computers and Managed
     # Devices despite the list endpoints showing thousands. The list endpoints
     # are authoritative, so we use them directly:
-    #   * `pro computers list` — lightweight basic computer list
+    #   * `pro computer-inventory list` — lightweight basic computer list
     #   * `pro mobile-devices list` — same for iOS
     # Both calls are paginated server-side; the response time is bounded.
     # We do NOT reuse `_overview_probe` for fleet gating anymore — overview
@@ -7345,7 +7341,7 @@ def _export_one(args, fmt, selected_sheets, terminal_dataset) -> int:
     # The PRK is NOT returned by the bulk computers-inventory list endpoint
     # (even with --section DISK_ENCRYPTION, which only carries the encryption
     # state, not the key itself). Pull from the dedicated FileVault endpoint
-    # `pro computers-inventory filevault --all`, then join to the inventory
+    # `pro computer-inventory filevault --all`, then join to the inventory
     # we already have on computerId so we get name / serial / assigned user.
     fv_rows: list[list[Any]] = []
     if _need_fv and _have_macos_fleet:
@@ -7908,6 +7904,7 @@ def _export_one(args, fmt, selected_sheets, terminal_dataset) -> int:
     elif len(_cloud_ldaps) == 1:
         _name = (_cloud_ldaps[0].get("displayName")
                  or _cloud_ldaps[0].get("provider")
+                 or _cloud_ldaps[0].get("name")
                  or "Configured")
         _ldap_summary = f"1 server ({_name})"
     else:
@@ -8730,7 +8727,7 @@ def _export_one(args, fmt, selected_sheets, terminal_dataset) -> int:
                     )
                     fixes.append(
                         lookup_msu_remediation(_ce or _cn)
-                        or "Flush failed commands and re-issue: `pro computers flush-commands --id <id> --status FAILED`."
+                        or "Flush failed commands and re-issue: `pro computer-inventory flush-commands --id <id> --status failed`."
                     )
 
             return (
